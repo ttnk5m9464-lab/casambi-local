@@ -1,0 +1,2 @@
+Casambi Local (HA 2025 backport), experimental
+Includes adapted source from https://github.com/lkempf/casambi-bt (0.3.2, commit ec23769), Apache License 2.0, original author Lukas Kempf. Modifications are documented in README.md and marked in the source files. The license text is included in LICENSE and custom_components/casambi_local/vendor/LICENSE. Neither the upstream author nor Casambi/Occhio/Home Assistant endorses this backport.
