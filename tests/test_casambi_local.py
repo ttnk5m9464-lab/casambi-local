@@ -204,3 +204,105 @@ async def test_connected_watchdog_notices_one_unavailable_fixture():
     c.connect.assert_awaited_once_with(recover_partial=True)
     assert c.reconnects==1
     m.turnOn.assert_not_called();m.setLevel.assert_not_called()
+
+
+def exhausted_recovery(now=540):
+    tracker=mod.FixtureRecovery();tracker.watched.add('synthetic-lamp')
+    units={'synthetic-lamp':fake_unit(False)}
+    tracker.observe(units,0)
+    tracker.consume(tracker.due(units,120),120)
+    tracker.consume(tracker.due(units,420),420)
+    return tracker,units
+
+
+def test_full_reload_is_delayed_once_per_outage_and_global_cooldown():
+    tracker,units=exhausted_recovery()
+    assert not tracker.full_reload_due(units,539)
+    assert tracker.full_reload_due(units,540)
+    tracker.consume_full_reload(540)
+    assert tracker.full_reloads==1
+    assert not tracker.full_reload_due(units,100000) # indefinitely offline
+    assert tracker.due(units,100000)==[] # no retry-budget reset by reload
+    units['synthetic-lamp']=fake_unit()
+    tracker.observe(units,100001);tracker.observe(units,100061)
+    assert not tracker.reload_consumed
+    units['synthetic-lamp']=fake_unit(False)
+    tracker.observe(units,100062)
+    tracker.consume(tracker.due(units,100182),100182)
+    tracker.consume(tracker.due(units,100482),100482)
+    assert tracker.full_reload_due(units,100602)
+
+
+def test_full_reload_cooldown_survives_brief_recovery():
+    tracker,units=exhausted_recovery()
+    tracker.consume_full_reload(540)
+    units['synthetic-lamp']=fake_unit()
+    tracker.observe(units,541);tracker.observe(units,601)
+    units['synthetic-lamp']=fake_unit(False)
+    tracker.observe(units,602)
+    tracker.consume(tracker.due(units,722),722)
+    tracker.consume(tracker.due(units,1022),1022)
+    assert not tracker.full_reload_due(units,1142)
+    assert tracker.full_reload_due(units,2340)
+
+
+@pytest.mark.asyncio
+async def test_full_reload_scheduled_on_correct_entry_without_commands():
+    tracker,units=exhausted_recovery()
+    c,m=make_controller();c.units=units;c.ready=True;c.fixture_recovery=tracker
+    c.entry.entry_id='synthetic-entry';c.entry.runtime_data=c;c.entry.state=mod.ConfigEntryState.LOADED
+    with patch.object(mod,'monotonic',return_value=540):
+        assert await c._schedule_full_reload()
+        assert not await c._schedule_full_reload()
+    c.hass.config_entries.async_schedule_reload.assert_called_once_with('synthetic-entry')
+    assert tracker.full_reloads==1
+    assert not c._lock.locked()
+    m.connect.assert_not_awaited();m.turnOn.assert_not_called();m.setLevel.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_full_reload_rechecks_actual_state_and_entry_lifecycle():
+    tracker,units=exhausted_recovery()
+    c,m=make_controller();c.units=units;c.ready=True;c.fixture_recovery=tracker
+    c.entry.entry_id='synthetic-entry';c.entry.runtime_data=c;c.entry.state=mod.ConfigEntryState.LOADED
+    with patch.object(mod,'monotonic',return_value=540):
+        c.entry.runtime_data=object() # previous controller was already replaced
+        assert not await c._schedule_full_reload()
+        c.entry.runtime_data=c;c.entry.state=mod.ConfigEntryState.NOT_LOADED
+        assert not await c._schedule_full_reload()
+        c.entry.state=mod.ConfigEntryState.LOADED;c.units['synthetic-lamp']=fake_unit()
+        assert not await c._schedule_full_reload()
+    c.hass.config_entries.async_schedule_reload.assert_not_called()
+    assert tracker.full_reloads==0
+
+
+@pytest.mark.asyncio
+async def test_recovery_budget_persists_through_config_entry_setup_unload():
+    from custom_components import casambi_local as integration
+    hass=MagicMock();hass.data={};hass.config_entries.async_forward_entry_setups=AsyncMock();hass.config_entries.async_unload_platforms=AsyncMock(return_value=True)
+    entry=SimpleNamespace(entry_id='shared-entry')
+    built=[]
+    def make(h,e,recovery=None):
+        c=MagicMock();c.connect=AsyncMock();c.close=AsyncMock();c.fixture_recovery=recovery;built.append(c);return c
+    with patch.object(integration,'Controller',side_effect=make):
+        assert await integration.async_setup_entry(hass,entry)
+        tracker=entry.runtime_data.fixture_recovery;tracker.consume_full_reload(100)
+        assert await integration.async_unload_entry(hass,entry)
+        assert await integration.async_setup_entry(hass,entry)
+        assert entry.runtime_data.fixture_recovery is tracker
+        assert tracker.reload_consumed and tracker.full_reloads==1
+        await integration.async_remove_entry(hass,entry)
+        assert entry.entry_id not in hass.data[mod.DOMAIN]
+
+
+@pytest.mark.asyncio
+async def test_reload_scheduling_failure_is_bounded():
+    tracker,units=exhausted_recovery()
+    c,m=make_controller();c.units=units;c.ready=True;c.fixture_recovery=tracker
+    c.entry.entry_id='synthetic-entry';c.entry.runtime_data=c;c.entry.state=mod.ConfigEntryState.LOADED
+    c.hass.config_entries.async_schedule_reload.side_effect=RuntimeError('synthetic failure')
+    with patch.object(mod,'monotonic',return_value=540):
+        assert not await c._schedule_full_reload()
+        assert not await c._schedule_full_reload()
+    assert c.errors==1 and tracker.full_reloads==1
+    c.hass.config_entries.async_schedule_reload.assert_called_once()
