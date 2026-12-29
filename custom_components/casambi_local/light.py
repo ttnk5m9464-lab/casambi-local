@@ -29,6 +29,7 @@ class CasambiLight(LightEntity):
     _attr_name=None
     def __init__(self,c,u):
         self.c=c;self.uid=u.uuid
+        c.fixture_recovery.watched.add(self.uid)
         self._attr_unique_id=f"{c.network_id}:{u.uuid}:light"
         self._attr_device_info=DeviceInfo(identifiers={(DOMAIN,self._attr_unique_id.rsplit(":",1)[0])},name=u.name,manufacturer=u.unitType.manufacturer,model=u.unitType.model)
         tc=temperature(u)
