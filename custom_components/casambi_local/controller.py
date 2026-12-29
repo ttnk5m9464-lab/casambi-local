@@ -10,6 +10,7 @@ from collections.abc import Callable
 from homeassistant.components import bluetooth
 from homeassistant.helpers.httpx_client import get_async_client
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.config_entries import ConfigEntryState
 
 from .const import DOMAIN, COMMAND_TIMEOUT, CONNECT_TIMEOUT, RECONNECT_DELAYS
 from .vendor import Casambi, Unit, Group, Scene
@@ -22,6 +23,8 @@ PARTIAL_OFFLINE_GRACE = 120
 PARTIAL_RETRY_GAP = 300
 PARTIAL_STABLE_RESET = 60
 PARTIAL_MAX_ATTEMPTS = 2
+FULL_RELOAD_SETTLE = 120
+FULL_RELOAD_MIN_GAP = 1800
 
 
 class FixtureRecovery:
@@ -31,6 +34,9 @@ class FixtureRecovery:
         self.online_since = {}
         self.attempts = {}
         self.next_retry = 0
+        self.reload_consumed = False
+        self.next_full_reload = 0
+        self.full_reloads = 0
 
     def observe(self, units, now):
         for uid in self.watched:
@@ -43,6 +49,13 @@ class FixtureRecovery:
             else:
                 self.online_since.pop(uid, None)
                 self.offline_since.setdefault(uid, now)
+        # A full reload is a last resort once per outage, not a periodic reset.
+        if self.watched and all(
+            uid in self.online_since
+            and now - self.online_since[uid] >= PARTIAL_STABLE_RESET
+            for uid in self.watched
+        ):
+            self.reload_consumed = False
 
     def due(self, units, now):
         self.observe(units, now)
@@ -57,6 +70,21 @@ class FixtureRecovery:
         for uid in due:
             self.attempts[uid] = self.attempts.get(uid, 0) + 1
 
+    def full_reload_due(self, units, now):
+        self.observe(units, now)
+        if self.reload_consumed or now < self.next_full_reload:
+            return False
+        # Give the second session refresh time to acquire actual fixture state.
+        if now < self.next_retry - PARTIAL_RETRY_GAP + FULL_RELOAD_SETTLE:
+            return False
+        return any(now - since >= PARTIAL_OFFLINE_GRACE
+                   and self.attempts.get(uid, 0) >= PARTIAL_MAX_ATTEMPTS
+                   for uid, since in self.offline_since.items())
+
+    def consume_full_reload(self, now):
+        self.reload_consumed = True
+        self.next_full_reload = now + FULL_RELOAD_MIN_GAP
+        self.full_reloads += 1
 
 
 def cache_path(hass):
@@ -68,7 +96,7 @@ def new_client(hass):
 
 
 class Controller:
-    def __init__(self, hass, entry, client=None):
+    def __init__(self, hass, entry, client=None, recovery=None):
         self.hass = hass
         self.entry = entry
         self.address = entry.data["address"]
@@ -87,7 +115,7 @@ class Controller:
         self.errors = 0
         self.reconnects = 0
         self.partial_reconnects = 0
-        self.fixture_recovery = FixtureRecovery()
+        self.fixture_recovery = recovery if recovery is not None else FixtureRecovery()
 
     def subscribe(self, callback):
         self._listeners.append(callback)
@@ -167,6 +195,31 @@ class Controller:
                     _LOGGER.warning("Casambi cleanup failed; connection remains unavailable")
                 raise
 
+    async def _schedule_full_reload(self):
+        recovery = self.fixture_recovery
+        if not recovery.full_reload_due(self.units, monotonic()):
+            return False
+        async with self._lock:
+            if (self.closed or not self.ready or not self.client.connected
+                or self.entry.runtime_data is not self
+                or self.entry.state is not ConfigEntryState.LOADED):
+                return False
+            now = monotonic()
+            if not recovery.full_reload_due(self.units, now):
+                return False
+            recovery.consume_full_reload(now)
+            _LOGGER.warning("Casambi: fixture still unavailable after session recovery; scheduling reload of only this integration")
+            try:
+                # HA 2025.12.2 schedules reload in an independent HA-owned task.
+                # Never await async_reload inside the entry-owned watchdog: unloading
+                # cancels that watchdog and needs the command lock to disconnect.
+                self.hass.config_entries.async_schedule_reload(self.entry.entry_id)
+                return True
+            except Exception as err:
+                self.errors += 1
+                _LOGGER.warning("Casambi integration reload scheduling failed (%s); automatic reload budget retained", type(err).__name__)
+                return False
+
     def start(self):
         if self._task is None:
             self._task = self.entry.async_create_background_task(self.hass, self._watch(), "Casambi reconnect")
@@ -186,6 +239,7 @@ class Controller:
                             self.errors += 1
                             _LOGGER.warning("Casambi partial recovery failed (%s); regular reconnect will retry", type(err).__name__)
                         continue
+                    await self._schedule_full_reload()
                     self._wake.clear()
                     try:
                         async with asyncio.timeout(5):

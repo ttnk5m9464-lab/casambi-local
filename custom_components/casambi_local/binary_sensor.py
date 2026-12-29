@@ -10,5 +10,5 @@ class Link(BinarySensorEntity):
     @property
     def is_on(self): return self.c.ready and self.c.client.connected
     @property
-    def extra_state_attributes(self):return {"reconnects":self.c.reconnects,"errors":self.c.errors,"partial_reconnects":self.c.partial_reconnects}
+    def extra_state_attributes(self):return {"reconnects":self.c.reconnects,"errors":self.c.errors,"partial_reconnects":self.c.partial_reconnects,"full_reloads":self.c.fixture_recovery.full_reloads}
     async def async_added_to_hass(self):self.async_on_remove(self.c.subscribe(self.async_write_ha_state))
