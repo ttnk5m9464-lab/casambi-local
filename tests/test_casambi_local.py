@@ -153,3 +153,54 @@ async def test_enrollment_caches_network_but_not_password():
     client.connect.assert_awaited_once_with(d,'PRIVATE-PASSWORD',forceOffline=False);client.disconnect.assert_awaited_once()
     assert f.async_create_entry.call_args.kwargs['data']=={'address':addr,'network_id':'network'}
     client.setLevel.assert_not_called();client.turnOn.assert_not_called()
+
+
+def test_fixture_recovery_is_delayed_bounded_and_rearms_after_stable_online():
+    tracker=mod.FixtureRecovery();tracker.watched.add('synthetic-lamp')
+    units={'synthetic-lamp':fake_unit(False)}
+    assert tracker.due(units,0)==[]
+    assert tracker.due(units,119)==[]
+    due=tracker.due(units,120);assert due==['synthetic-lamp'];tracker.consume(due,120)
+    assert tracker.due(units,419)==[]
+    due=tracker.due(units,420);assert due==['synthetic-lamp'];tracker.consume(due,420)
+    assert tracker.due(units,10000)==[]
+    units['synthetic-lamp']=fake_unit();tracker.observe(units,10001);tracker.observe(units,10061)
+    units['synthetic-lamp']=fake_unit(False)
+    assert tracker.due(units,10062)==[]
+    assert tracker.due(units,10182)==['synthetic-lamp']
+
+@pytest.mark.asyncio
+async def test_partial_recovery_refreshes_session_without_commands():
+    c,m=make_controller();d1,d2=MagicMock(),MagicMock()
+    other=fake_unit();other.uuid='other-lamp';other.deviceId=2;m.units.append(other)
+    with patch.object(mod.bluetooth,'async_ble_device_from_address',side_effect=[d1,d2]):
+        await c.connect();l=CasambiLight(c,c.units['synthetic-lamp']); healthy=CasambiLight(c,other);c.units[l.uid]._online=False
+        assert healthy.available and not l.available
+        c.fixture_recovery.offline_since[l.uid]=mod.monotonic()-mod.PARTIAL_OFFLINE_GRACE-1
+        m.units=[fake_unit(),other]
+        assert await c.connect(recover_partial=True)
+    assert l.available and healthy.available and c.partial_reconnects==1
+    assert [call.args[0] for call in m.connect.await_args_list]==[d1,d2]
+    m.turnOn.assert_not_called();m.setLevel.assert_not_called();m.setVertical.assert_not_called()
+
+@pytest.mark.asyncio
+async def test_partial_recovery_skips_if_fixture_has_already_recovered():
+    c,m=make_controller()
+    with patch.object(mod.bluetooth,'async_ble_device_from_address',return_value=MagicMock()):
+        await c.connect(); l=CasambiLight(c,c.units['synthetic-lamp'])
+        c.fixture_recovery.offline_since[l.uid]=mod.monotonic()-mod.PARTIAL_OFFLINE_GRACE-1
+        assert not await c.connect(recover_partial=True)
+    assert m.connect.await_count==1 and l.available and c.partial_reconnects==0
+
+@pytest.mark.asyncio
+async def test_connected_watchdog_notices_one_unavailable_fixture():
+    c,m=make_controller();c.ready=True;c.units={'synthetic-lamp':fake_unit(False)}
+    l=CasambiLight(c,c.units['synthetic-lamp'])
+    c.fixture_recovery.offline_since[l.uid]=mod.monotonic()-mod.PARTIAL_OFFLINE_GRACE-1
+    async def simulated_recovery(**kwargs):
+        c.closed=True;return True
+    c.connect=AsyncMock(side_effect=simulated_recovery)
+    await c._watch()
+    c.connect.assert_awaited_once_with(recover_partial=True)
+    assert c.reconnects==1
+    m.turnOn.assert_not_called();m.setLevel.assert_not_called()

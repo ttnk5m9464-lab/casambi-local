@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from time import monotonic
 from pathlib import Path
 from collections.abc import Callable
 
@@ -14,6 +15,48 @@ from .const import DOMAIN, COMMAND_TIMEOUT, CONNECT_TIMEOUT, RECONNECT_DELAYS
 from .vendor import Casambi, Unit, Group, Scene
 
 _LOGGER = logging.getLogger(__name__)
+
+# A missing fixture can outlive a perfectly healthy network session. Limit
+# recovery so a deliberately unpowered fixture cannot destabilize other lights.
+PARTIAL_OFFLINE_GRACE = 120
+PARTIAL_RETRY_GAP = 300
+PARTIAL_STABLE_RESET = 60
+PARTIAL_MAX_ATTEMPTS = 2
+
+
+class FixtureRecovery:
+    def __init__(self):
+        self.watched = set()
+        self.offline_since = {}
+        self.online_since = {}
+        self.attempts = {}
+        self.next_retry = 0
+
+    def observe(self, units, now):
+        for uid in self.watched:
+            unit = units.get(uid)
+            if unit and unit.online and unit.state is not None:
+                self.offline_since.pop(uid, None)
+                self.online_since.setdefault(uid, now)
+                if now - self.online_since[uid] >= PARTIAL_STABLE_RESET:
+                    self.attempts.pop(uid, None)
+            else:
+                self.online_since.pop(uid, None)
+                self.offline_since.setdefault(uid, now)
+
+    def due(self, units, now):
+        self.observe(units, now)
+        if now < self.next_retry:
+            return []
+        return [uid for uid, since in self.offline_since.items()
+                if now - since >= PARTIAL_OFFLINE_GRACE
+                and self.attempts.get(uid, 0) < PARTIAL_MAX_ATTEMPTS]
+
+    def consume(self, due, now):
+        self.next_retry = now + PARTIAL_RETRY_GAP
+        for uid in due:
+            self.attempts[uid] = self.attempts.get(uid, 0) + 1
+
 
 
 def cache_path(hass):
@@ -43,6 +86,8 @@ class Controller:
         self.scenes: dict[int, Scene] = {}
         self.errors = 0
         self.reconnects = 0
+        self.partial_reconnects = 0
+        self.fixture_recovery = FixtureRecovery()
 
     def subscribe(self, callback):
         self._listeners.append(callback)
@@ -75,11 +120,23 @@ class Controller:
         async with asyncio.timeout(15):
             await self.client.disconnect()
 
-    async def connect(self):
+    async def connect(self, *, recover_partial=False):
         async with self._lock:
             if self.closed:
                 raise HomeAssistantError("Integration is stopping")
-            if self.ready and self.client.connected:
+            if recover_partial:
+                # Recheck under the same lock used for commands. If a lamp
+                # recovered while waiting, leave the working session untouched.
+                if not self.ready or not self.client.connected:
+                    return False
+                now = monotonic()
+                due = self.fixture_recovery.due(self.units, now)
+                if not due:
+                    return False
+                self.fixture_recovery.consume(due, now)
+                self.partial_reconnects += 1
+                _LOGGER.warning("Casambi: refreshing network session for %d persistently unavailable light(s)", len(due))
+            elif self.ready and self.client.connected:
                 return
             self._register()
             await self._cleanup()
@@ -99,7 +156,9 @@ class Controller:
                         raise HomeAssistantError("No known fixtures in cached network")
                 self.units, self.groups, self.scenes = units, groups, scenes
                 self.ready = True
+                self.fixture_recovery.observe(self.units, monotonic())
                 self.notify()
+                return True
             except BaseException:
                 self.ready = False
                 try:
@@ -118,6 +177,15 @@ class Controller:
             while not self.closed:
                 if self.ready and self.client.connected:
                     failures = 0
+                    if self.fixture_recovery.due(self.units, monotonic()):
+                        try:
+                            if await self.connect(recover_partial=True):
+                                self.reconnects += 1
+                                self.notify()
+                        except Exception as err:
+                            self.errors += 1
+                            _LOGGER.warning("Casambi partial recovery failed (%s); regular reconnect will retry", type(err).__name__)
+                        continue
                     self._wake.clear()
                     try:
                         async with asyncio.timeout(5):

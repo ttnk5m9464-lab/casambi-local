@@ -1,7 +1,7 @@
 {
   "domain": "casambi_local",
   "name": "Casambi Local (HA 2025 backport)",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "config_flow": true,
   "dependencies": ["bluetooth_adapters"],
   "iot_class": "local_push",
